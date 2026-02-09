@@ -1312,6 +1312,7 @@ export class TautulliService {
     let totalSkipped = 0;
     let lastProgressTime = Date.now();
     let chunkNumber = 0;
+    let maxExternalIdBoundary: number | null = null;
 
     // Process in chunks until no more sessions to enrich
     while (true) {
@@ -1321,6 +1322,19 @@ export class TautulliService {
       // Only enrich sessions where sourceVideoCodec is NULL (indicates no stream data)
       // Order by externalSessionId DESC to process recent sessions first (higher row_id = more recent)
       // Note: Tautulli may have purged stream data for older sessions, those will be skipped
+      const baseWhere = and(
+        eq(sessions.serverId, serverId),
+        isNotNull(sessions.externalSessionId),
+        isNull(sessions.sourceVideoCodec)
+      );
+
+      // Max ID boundary to avoid reselecting previously processed rows
+      // Prevents infinite loop if the number of skipped sessions is more than the chunk size
+      const whereWithBoundary =
+        maxExternalIdBoundary !== null
+          ? and(baseWhere, sql`CAST(${sessions.externalSessionId} AS INTEGER) < ${maxExternalIdBoundary}`)
+          : baseWhere;
+
       const sessionsToEnrich = await db
         .select({
           id: sessions.id,
@@ -1328,18 +1342,24 @@ export class TautulliService {
           sessionKey: sessions.sessionKey,
         })
         .from(sessions)
-        .where(
-          and(
-            eq(sessions.serverId, serverId),
-            isNotNull(sessions.externalSessionId),
-            isNull(sessions.sourceVideoCodec)
-          )
-        )
+        .where(whereWithBoundary)
         .orderBy(sql`CAST(${sessions.externalSessionId} AS INTEGER) DESC`)
         .limit(CHUNK_SIZE);
 
       if (sessionsToEnrich.length === 0) {
         break; // No more sessions to enrich
+      }
+
+      // Set ID boundary as lowest ID retrieved as we are traversing items in descending order
+      const numericIds = sessionsToEnrich
+        .map((s: { externalSessionId: string | null }) =>
+          s.externalSessionId ? parseInt(s.externalSessionId, 10) : NaN
+        )
+        .filter((n: number) => Number.isFinite(n));
+
+      if (numericIds.length > 0) {
+        const minId = Math.min(...numericIds);
+        maxExternalIdBoundary = minId;
       }
 
       progress.totalRecords += sessionsToEnrich.length;
